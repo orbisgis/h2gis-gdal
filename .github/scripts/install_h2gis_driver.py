@@ -135,6 +135,11 @@ def read_zip(name, local_zip, release):
                     raise RuntimeError(f"{local_zip} holds {', '.join(inner)}, not {name}")
                 return archive.read(name)
         return data
+    return download(name, release)
+
+
+def download(name, release):
+    """Bytes of a file of a GitHub release of h2gis-gdal."""
     if release == "latest":
         # releases/latest/download ignores the pre-releases: ask the API
         try:
@@ -151,7 +156,7 @@ def read_zip(name, local_zip, release):
         with urllib.request.urlopen(url) as response:
             return response.read()
     except Exception as error:
-        raise RuntimeError(f"Cannot download {url}: {error}. No binary for this GDAL version, or a "
+        raise RuntimeError(f"Cannot download {url}: {error}. Not in this release, or a "
                            f"pre-release only (set RELEASE to its tag, e.g. v0.0.1)? "
                            f"See {REPOSITORY}/releases") from error
 
@@ -321,8 +326,9 @@ def main():
         sys.exit(f"Error: {error}")
 
 
-if qgis_application() is not None:
-    # Run from the Python console or the script editor of QGIS
+if qgis_application() is not None and not __package__:
+    # Run from the Python console or the script editor of QGIS (not imported
+    # by the H2GIS plugin of QGIS, which installs the driver itself)
     try:
         uninstall() if UNINSTALL else install()
     except RuntimeError as error:

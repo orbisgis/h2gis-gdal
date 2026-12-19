@@ -1,0 +1,2 @@
+sqlparse 0.6.1 (https://github.com/andialbrecht/sqlparse, BSD 3-Clause, see LICENSE-sqlparse),
+used by the SQL panel to format SQL when sqlparse is not installed with QGIS.

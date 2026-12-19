@@ -360,13 +360,37 @@ jobs:
           name: conda-${{ matrix.os }}-gdal${{ matrix.gdal }}
           path: dist/*
 
+  # The H2GIS plugin for QGIS (qgis-plugin/): a zip to install with Plugins >
+  # Install from ZIP. Built here for the tests of a branch (driver of the most
+  # recent release); the release job builds it again for its own tag.
+  qgis-plugin:
+    name: QGIS plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check and build
+        run: |
+          python3 -m py_compile qgis-plugin/h2gis/*.py qgis-plugin/build.py qgis-plugin/translations.py
+          # The texts of the code must be in the translation files
+          python3 qgis-plugin/translations.py update
+          if ! git diff --quiet -- qgis-plugin/h2gis/i18n; then
+            echo "::warning::Texts of the plugin are not in the translation files: run" \
+                 "python3 qgis-plugin/translations.py update, translate them, then compile"
+            git diff --stat -- qgis-plugin/h2gis/i18n
+          fi
+          python3 qgis-plugin/build.py --output plugin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h2gis-qgis-plugin
+          path: plugin/h2gis-qgis-plugin.zip
+
   # On a tag v* pushed, or on a manual run with a release tag. A manual run
   # creates the tag on the commit built; if the release exists, its zips are
   # replaced.
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release != '')
-    needs: [config, linux, linux-distributions, windows-osgeo4w, conda]
+    needs: [config, linux, linux-distributions, windows-osgeo4w, conda, qgis-plugin]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -400,6 +424,17 @@ jobs:
           # The script of the release installs the zips of this release
           sed "s/^RELEASE = \"latest\"/RELEASE = \"$TAG\"/" .github/scripts/install_h2gis_driver.py > dist/install_h2gis_driver.py
           grep -n '^RELEASE = ' dist/install_h2gis_driver.py
+      - name: QGIS plugin
+        run: |
+          # The plugin of the release installs the driver of this release
+          # (replaces the zip of the qgis-plugin job, built for "latest"), and
+          # plugins.xml, a QGIS plugin repository of this release (experimental
+          # for a pre-release): QGIS offers the updates of the plugin with
+          # https://github.com/<repo>/releases/latest/download/plugins.xml
+          options=()
+          if [ "$PRERELEASE" = "true" ]; then options+=(--experimental); fi
+          python3 qgis-plugin/build.py --release "$TAG" --output dist --plugins-xml \
+            --repository "$GITHUB_REPOSITORY" "${options[@]}"
       - name: Checksums
         run: |
           cd dist

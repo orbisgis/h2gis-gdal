@@ -1,0 +1,21 @@
+[general]
+name=H2GIS
+qgisMinimumVersion=3.22
+description=Create, open and edit H2GIS spatial databases (.mv.db), as GeoPackage
+about=H2GIS databases in QGIS, with the H2GIS driver for GDAL, downloaded and installed by the plugin for the GDAL version of QGIS (Linux, Windows, macOS with conda).
+ - Layer > Create Layer > New H2GIS Layer...: a table in a new or existing database
+ - Browser > H2GIS: the databases, their tables, drag and drop of layers into a database
+ - Export to H2GIS... in the context menu of the layers
+ - Processing > H2GIS: export layers to a database
+ License: LGPL-3.0 (see LICENSE). The SQL panel formats SQL with sqlparse (BSD 3-Clause, see ext/LICENSE-sqlparse).
+version=0.0.0
+author=OrbisGIS
+email=info@orbisgis.org
+homepage=https://github.com/orbisgis/h2gis-gdal
+tracker=https://github.com/orbisgis/h2gis-gdal/issues
+repository=https://github.com/orbisgis/h2gis-gdal
+category=Database
+icon=icon.png
+tags=h2gis,h2,database,spatial database,gdal
+experimental=False
+deprecated=False

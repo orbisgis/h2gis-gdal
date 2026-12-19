@@ -146,6 +146,74 @@ ogrinfo -ro /tmp/migisdb.mv.db
 bash tests/smoke_test.sh
 ```
 
+## QGIS plugin
+
+The H2GIS plugin for QGIS (`qgis-plugin/`, QGIS 3.22 or later) is the easiest
+way to use H2GIS databases in QGIS. Each release has it as
+`h2gis-qgis-plugin.zip`, and a QGIS plugin repository, `plugins.xml`, so that
+QGIS lists the plugin and offers its updates:
+
+1. *Plugins > Manage and Install Plugins > Settings*, *Plugin Repositories >
+   Add…*, with the URL
+   `https://github.com/orbisgis/h2gis-gdal/releases/latest/download/plugins.xml`
+   (the last release; for a pre-release, the URL of its own `plugins.xml`,
+   `…/releases/download/<tag>/plugins.xml`, and *Show also experimental
+   plugins*, as a pre-release is experimental);
+2. *All* tab: search *H2GIS*, *Install Plugin*.
+
+Without the repository, install the zip with *Install from ZIP* (no updates).
+
+The plugin then:
+
+- downloads and installs the driver of its release for the GDAL version of
+  QGIS, in the QGIS profile (a message offers it at the first start, or
+  *Database > H2GIS > Install or Update the H2GIS Driver*), and loads it at
+  each start;
+- adds *Layer > Create Layer > New H2GIS Layer…*. It offers the following features : 
+  table (name, geometry type, CRS, fields) in a new or existing database,
+  with its user and password, added to the project;
+- adds an *H2GIS* entry to the Browser: the databases (connections, whose
+  passwords are kept in the authentication database of QGIS), their tables
+  and the columns of the tables, with context menus: new database, add an
+  existing database, 
+- *Execute SQL…* (the *H2GIS — SQL* panel: the database,
+  an SQL editor with line numbers, scripts opened from and saved to .sql
+  files, the result as a table; a script runs in a task of QGIS, its
+  running statement marked in the editor, and *Stop* cancels it; tables and
+  columns dragged from the Browser give their names to the editor; 
+- *Format* (Ctrl+Shift+F) formats the SQL with sqlparse, shipped in `h2gis/ext`), 
+- *Show in Files*, *File Properties…* (size, dates, H2
+  and H2GIS versions, tables), database account, new table, delete a table,
+  add a column, delete a column. Layers dropped on a database are copied
+  into it;
+*Export to H2GIS…* to the context menu of the vector layers, and the
+  Processing algorithm *H2GIS > Export layers to an H2GIS database*.
+
+*Database Account…* sets the user, the password and the open options of a
+database: *Share the database with other programs* (`AUTO_SERVER`, on by
+default: other programs using `AUTO_SERVER` too can open the database while
+QGIS has it open, and the others are refused), the schemas listed (`SCHEMA`)
+and the tables without geometry (`LIST_ALL_TABLES`). They are used by the
+Browser, the dialogs and the layers.
+
+The password of a database protected by one is written in the source of its
+layers, so in the projects that use them.
+
+To build the zip of a branch: `python3 qgis-plugin/build.py` (`dist/`).
+
+The plugin follows the language of QGIS: its texts are translated in
+`qgis-plugin/h2gis/i18n/h2gis_<language>.ts` (French for now). After a change
+of the texts of the code, or to add a language (`de`, `es`...):
+
+```sh
+python3 qgis-plugin/translations.py update [de]   # the texts of the code -> the .ts files
+# translate the .ts files (Qt Linguist, or a text editor), then:
+python3 qgis-plugin/translations.py compile       # .ts -> .qm (Qt lrelease)
+```
+
+Commit the `.ts` and `.qm` files. `build.py` compiles them again when
+`lrelease` is installed.
+
 ## Auto install
 
 GDAL loads the plugins of the directories listed in `GDAL_DRIVER_PATH`. The
@@ -202,29 +270,6 @@ ogr2ogr -f GPKG zones.gpkg mydb.mv.db -nln ZONES \
 ogrinfo mydb.mv.db -sql "CREATE TABLE BIG AS SELECT * FROM BUILDING WHERE ST_Area(THE_GEOM) > 500"
 ```
 
-- A query (`SELECT`, `WITH`, `VALUES`, `TABLE`, `CALL`, `EXPLAIN`, `SHOW`...)
-  returns a read-only result layer, read by batches. Its FIDs are the row
-  numbers; its geometry fields have any geometry type, and the SRS of the SRID
-  of their first geometries. The attribute and spatial filters set on a result
-  layer are evaluated by GDAL.
-- Another statement returns no layer. It is refused when the database is
-  opened read-only.
-- The layers follow the schema changes made by SQL on the same dataset, like
-  in the GeoPackage driver: the tables created by `CREATE TABLE` or
-  `CREATE VIEW` become layers, the dropped ones are removed (their layer
-  objects become invalid, as after `DeleteLayer()`), and the definition of a
-  table changed by `ALTER TABLE` (columns added, dropped, renamed, geometry
-  columns, spatial indexes) is updated in place. Only the tables named in the
-  statement are read again, about 2 ms each; a script of several statements,
-  a renamed table, `DROP ... CASCADE` or `DROP SCHEMA` read all the tables
-  again (about 0.8 ms per table of the database).
-- A dataset opened elsewhere (another `GDALOpen()`, a QGIS layer) keeps its
-  view of the schema until it is reopened. The data changes (`INSERT`,
-  `UPDATE`, `DELETE`) are seen at once by every dataset.
-- With `-dialect OGRSQL` or `-dialect SQLITE`, the statement is run by GDAL
-  on the layers, as with any other driver; GDAL turns `ALTER TABLE ADD COLUMN`
-  and `DROP TABLE` into `CreateField()` and `DeleteLayer()`.
-
 ### Open options
 
 | Option | Default | Description |
@@ -261,6 +306,58 @@ ogr2ogr -update -append -doo AUTO_SERVER=YES mydb.mv.db roads.geojson -nln ROADS
 | `OVERWRITE` | `NO` | Replace an existing table of the same name (refused if a view depends on it) |
 
 
+### Layers from SQL scripts
+
+In the SQL panel, some functions have been added to interact with QGIS.
+
+```sql
+CALL QGIS_ADD_LAYER(source [, name [, style [, group]]]);
+CALL QGIS_REMOVE_LAYER(name [, group]);
+CALL QGIS_ZOOM_TO(target [, group]);
+```
+
+- `QGIS_ADD_LAYER` transforms a query or table as a QGIS layer.
+
+- `source`: a query (`SELECT ...`, a read-only layer run again when it is
+  drawn) or the name of a table. `name`: the name of the layer (the table, or
+  *Query*). `style`: a `.qml` file (the style of QGIS by default). `group`: the
+  group of the layer, `'Analysis/Indicators'` for a group in a group, made if
+  missing.
+- Each argument is a string in quotes (`''` for a quote in it) or `NULL` for
+  its default.
+- The path of a style works on Linux, Windows and macOS: `/` or `\` as
+  separator, `~`, `$VAR`, `${VAR}` or `%VAR%` (`'%USERPROFILE%\styles\grid.qml'`,
+  `'~/styles/grid.qml'`), and a relative path (`'styles/grid.qml'`) from the
+  folder of the `.sql` file of the script, else of the QGIS project: a script
+  with its styles next to it runs on all systems.
+- A layer of the same name in the same group, from the same database, is
+  replaced: its source changes, its place and its style stay, so a script can
+  be run again.
+- `QGIS_REMOVE_LAYER` removes the layers of the name in the group, or in all
+  the project without group; `CALL QGIS_REMOVE_LAYER(NULL, 'Analysis')` removes the
+  group and its layers. Removing what is not there is not an error.
+- `QGIS_ZOOM_TO` zooms the map to the layers of the name (in the group, or in
+  all the project without group), to all the layers of a group
+  (`CALL QGIS_ZOOM_TO(NULL, 'Analysis')`), or to the geometries of a query
+  (`CALL QGIS_ZOOM_TO('SELECT THE_GEOM FROM TOWNS WHERE NAME = ''Vannes''')`).
+  The extent is reprojected to the CRS of the map, with a margin; a single
+  point centers the map. A layer or a group not found is an error; a query
+  without geometry is a warning, the map does not move.
+- The CRS of a layer is the SRID of its geometries (a computed geometry keeps
+  it), reprojected by QGIS to the CRS of the map. A layer whose geometries
+  have no SRID (0) is added with a warning, as it is drawn as if it were in
+  the CRS of the map: `ST_SetSRID(THE_GEOM, 2154)` in the query fixes it.
+
+```sql
+CALL QGIS_ADD_LAYER('SELECT ID, THE_GEOM FROM GRID WHERE TYPE = ''A''', 'Cells A', NULL, 'Analysis/Indicators');
+CALL QGIS_ADD_LAYER('GRID', NULL, '/home/me/grid.qml', 'Analysis');
+CALL QGIS_ZOOM_TO('Cells A', 'Analysis/Indicators');
+```
+
+Elsewhere (DBeaver, H2GIS in Java, GDAL), H2 gives `Function "QGIS_ADD_LAYER" not found`.
+
 ## License
 
-LGPL 3.0
+This librairy and the QGIS plugin are distributed under LGPL 3.0.
+
+The QGIS plugin integrates [sqlparse](https://github.com/andialbrecht/sqlparse), under the BSD 3-Clause license.

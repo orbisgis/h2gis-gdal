@@ -523,7 +523,7 @@ class SqlPanel(QWidget):
         self.stop_button.hide()
         self.clear_button = QPushButton(tr("Clear"))
         self.clear_button.setToolTip(tr("Clear the script"))
-        self.clear_button.clicked.connect(self.editor.clear)
+        self.clear_button.clicked.connect(lambda: self.set_script(""))
         self.format_action = QAction(tr("Format SQL"), self)
         self.format_action.setShortcut(QKeySequence("Ctrl+Shift+F"))
         self.format_action.setShortcutContext(Qt.WidgetWithChildrenShortcut)
@@ -732,7 +732,7 @@ class SqlPanel(QWidget):
             QMessageBox.critical(self, tr("H2GIS — SQL"), tr("Cannot open {file}:\n{error}").format(
                 file=path, error=error))
             return False
-        self.editor.setText(text)
+        self.set_script(text)
         self.editor.setModified(False)
         self.file_path = path
         QgsSettings().setValue(LAST_SQL_DIRECTORY, os.path.dirname(path))
@@ -768,16 +768,29 @@ class SqlPanel(QWidget):
         self._show_file()
         return True
 
+    def set_script(self, text):
+        """Replace the script, as one step to undo: setText() and clear() of
+        QScintilla empty the undo history."""
+        editor = self.editor
+        editor.beginUndoAction()
+        editor.selectAll()
+        if text:
+            editor.replaceSelectedText(text)
+        else:
+            editor.removeSelectedText()
+        editor.endUndoAction()
+        editor.setFocus()
+
     def add_sql(self, sql):
         """Add a statement at the end of the script, and select it."""
         text = self.editor.text().rstrip()
         if not text:
-            self.editor.setText(sql)
+            self.set_script(sql)
             return
         spans = statements(text)
         if spans and not text[spans[-1][1]:].strip().startswith(";"):
             text += ";"  # the last statement of the script ends before the new one
-        self.editor.setText(text + "\n\n" + sql)
+        self.set_script(text + "\n\n" + sql)
         last = self.editor.lines() - 1
         self.editor.setSelection(last, 0, last, len(self.editor.text(last)))
 

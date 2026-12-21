@@ -149,6 +149,9 @@ bash tests/smoke_test.sh
 
 ## QGIS plugin
 
+![The H2GIS plugin in QGIS](docs/images/qgis_plugin.png)
+
+
 The H2GIS plugin for QGIS (`qgis-plugin/`, QGIS 3.22 or later) is the easiest
 way to use H2GIS databases in QGIS. Each release has it as
 `h2gis-qgis-plugin.zip`, and a QGIS plugin repository, `plugins.xml`, so that
@@ -354,8 +357,6 @@ CALL QGIS_ADD_LAYER('SELECT ID, THE_GEOM FROM GRID WHERE TYPE = ''A''', 'Cells A
 CALL QGIS_ADD_LAYER('GRID', NULL, '/home/me/grid.qml', 'Analysis');
 CALL QGIS_ZOOM_TO('Cells A', 'Analysis/Indicators');
 ```
-
-Elsewhere (DBeaver, H2GIS in Java, GDAL), H2 gives `Function "QGIS_ADD_LAYER" not found`.
 
 ## License
 

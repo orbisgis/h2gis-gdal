@@ -21,15 +21,16 @@ from qgis.core import (
     QgsDataProvider,
     QgsErrorItem,
     QgsLayerItem,
+    QgsMapLayerType,
     QgsMimeDataUtils,
     QgsTask,
     QgsVectorLayer,
 )
-from qgis.gui import QgsDataItemGuiProvider, QgsPasswordLineEdit
+from qgis.gui import QgsBrowserTreeView, QgsDataItemGuiContext, QgsDataItemGuiProvider, QgsPasswordLineEdit
 from qgis.PyQt import sip
 import sys
 
-from qgis.PyQt.QtCore import QProcess, QUrl
+from qgis.PyQt.QtCore import QEvent, QObject, QProcess, QUrl
 from qgis.PyQt.QtGui import QDesktopServices, QIcon
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
@@ -457,6 +458,7 @@ class GuiProvider(QgsDataItemGuiProvider):
         path = item.path()
         if path == ROOT_PATH:
             self._action(menu, tr("New H2GIS Layer…"), lambda: self.plugin.new_layer(), ICON)
+            self._action(menu, tr("New Database…"), self.new_database, ICON)
             self._action(menu, tr("Add an Existing Database…"), self.add_database)
         elif item.providerKey() == PROVIDER_KEY and connection_name(path) and not table_name(path):
             name = connection_name(path)
@@ -483,7 +485,13 @@ class GuiProvider(QgsDataItemGuiProvider):
                 name, f'SELECT * FROM "{table}" LIMIT 100'), QgsApplication.iconPath("mActionRunSql.svg"))
             self._action(menu, tr("Add Column…"), lambda: self.add_column(name, table))
             menu.addSeparator()
-            self._action(menu, tr("Delete Table {table}…").format(table=table), lambda: self.delete_table(name, table))
+            tables = self.selected_tables(selected_items)
+            if len(tables) > 1 and (name, table) in tables:
+                self._action(menu, tr("Delete {count} Tables…").format(count=len(tables)),
+                             lambda: self.delete_tables(tables))
+            else:
+                self._action(menu, tr("Delete Table {table}…").format(table=table),
+                             lambda: self.delete_tables([(name, table)]))
 
     # Actions
 
@@ -540,22 +548,71 @@ class GuiProvider(QgsDataItemGuiProvider):
             core.remove_connection(name)
             self.refresh()
 
-    def delete_table(self, name, table):
-        connection = core.connection(name)
-        if not connection:
+    @staticmethod
+    def selected_tables(items):
+        """(connection, table) of the H2GIS tables among the selected items."""
+        tables = []
+        for item in items or []:
+            path = item.path()
+            # the tables are layer items of the provider ogr: known by their path
+            if path.startswith(ROOT_PATH + "/") and connection_name(path) and table_name(path) and not column_of(path):
+                tables.append((connection_name(path), table_name(path)))
+        return tables
+
+    def delete_tables(self, tables):
+        """Delete tables, of one or several databases, after one confirmation."""
+        tables = [(name, table) for name, table in tables if core.connection(name)]
+        if not tables:
             return
-        answer = QMessageBox.question(
-            self._parent(), "H2GIS", tr("Delete the table {table} of {name}?\nIts data will be lost.").format(
-                table=table, name=name),
-            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if len(tables) == 1:
+            question = tr("Delete the table {table} of {name}?\nIts data will be lost.").format(
+                table=tables[0][1], name=tables[0][0])
+        else:
+            listed = [f"{table} ({name})" for name, table in tables[:20]]
+            if len(tables) > 20:
+                listed.append("…")
+            question = tr("Delete these {count} tables?\n{tables}\nTheir data will be lost.").format(
+                count=len(tables), tables="\n".join(listed))
+        answer = QMessageBox.question(self._parent(), "H2GIS", question,
+                                      QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
         if answer != QMessageBox.Yes:
             return
+        errors, changed = [], []
+        for name, table in tables:
+            connection = core.connection(name)
+            if not self._check_not_edited(connection.path, table):
+                continue
+            try:
+                core.delete_table(connection.path, table, **connection.account())
+            except core.H2GISError as error:
+                errors.append(tr("Cannot delete the table {table}:\n{error}").format(table=table, error=error))
+            if name not in changed:
+                changed.append(name)
+        for name in changed:
+            self.refresh(name)
+        if errors:
+            QMessageBox.critical(self._parent(), "H2GIS", "\n\n".join(errors))
+
+    def new_database(self):
+        """Create an empty database, and its connection."""
+        path, _ = QFileDialog.getSaveFileName(self._parent(), tr("New H2GIS Database"), "",
+                                              tr("H2GIS database (*.mv.db)"))
+        if not path:
+            return
+        path = core.database_path(path)
+        if os.path.exists(path):
+            QMessageBox.warning(self._parent(), "H2GIS", tr(
+                "{path} exists: add it with Add an Existing Database.").format(path=path))
+            return
         try:
-            core.delete_table(connection.path, table, **connection.account())
+            # Created with the default account (user sa, empty password), its administrator
+            core.open_database(path, create=True)
+            core.save_connection(core.unique_connection_name(path), path)
         except core.H2GISError as error:
-            QMessageBox.critical(self._parent(), "H2GIS", tr("Cannot delete the table {table}:\n{error}").format(
-                table=table, error=error))
-        self.refresh(name)
+            QMessageBox.critical(self._parent(), "H2GIS", tr("Cannot create the database {path}:\n{error}").format(
+                path=path, error=error))
+            return
+        self.refresh()
 
     def execute_sql(self, name, sql=""):
         """The SQL panel (made, or shown again) on a database, with a query added."""
@@ -719,4 +776,125 @@ class GuiProvider(QgsDataItemGuiProvider):
                                     run, on_finished=finished)
         self.tasks.append(task)
         QgsApplication.taskManager().addTask(task)
+        return True
+
+
+def data_item(view, index):
+    """The data item of an index of a view of the Browser. The model of the view
+    is a proxy model of the browser model, without its QGIS type in Python."""
+    browser_model = view.browserModel()
+    if browser_model is None or not index.isValid():
+        return None
+    model = view.model()
+    while hasattr(model, "mapToSource"):
+        index, model = model.mapToSource(index), model.sourceModel()
+    return browser_model.dataItem(index)
+
+
+class BrowserViewFilter(QObject):
+    """
+    On the views of the Browser panels:
+    - files dragged from the file manager of the system (Shapefile,
+      GeoPackage...) onto a database. The Browser of QGIS takes QGIS layers
+      only and refuses them: they are taken here, and imported as the layers
+      dropped on a database (GuiProvider.handleDrop);
+    - the Delete key on selected H2GIS tables deletes them (after a confirmation).
+    """
+
+    _EVENTS = (QEvent.DragEnter, QEvent.DragMove, QEvent.Drop)
+
+    def __init__(self, provider, iface):
+        super().__init__()
+        self.provider = provider
+        self.views = iface.mainWindow().findChildren(QgsBrowserTreeView)
+        for view in self.views:
+            view.installEventFilter(self)  # keys
+            view.viewport().installEventFilter(self)  # drag and drop
+
+    def remove(self):
+        for view in self.views:
+            if not sip.isdeleted(view):
+                view.removeEventFilter(self)
+                view.viewport().removeEventFilter(self)
+        self.views = []
+
+    def _view(self, widget):
+        """The view of the Browser of a widget (the view or its viewport): the
+        objects given to eventFilter do not have their QGIS type in Python."""
+        for view in self.views:
+            if not sip.isdeleted(view) and (widget is view or widget is view.viewport()
+                                            or sip.unwrapinstance(widget) in (sip.unwrapinstance(view),
+                                                                               sip.unwrapinstance(view.viewport()))):
+                return view
+        return None
+
+    def _delete_key(self, view, event):
+        """Delete key on a selection of H2GIS tables only: True if they are deleted."""
+        if event.key() != Qt.Key_Delete or event.modifiers() not in (Qt.NoModifier, Qt.KeypadModifier):
+            return False
+        items = [data_item(view, index) for index in view.selectionModel().selectedRows()]
+        tables = self.provider.selected_tables([i for i in items if i is not None])
+        if not tables or len(tables) != len(items):
+            return False  # other items selected: QGIS handles the key
+        self.provider.delete_tables(tables)
+        return True
+
+    @staticmethod
+    def _files(mime):
+        """The local files of a drag that has no QGIS layer, else []."""
+        if mime is None or not mime.hasUrls() or mime.hasFormat("application/x-vnd.qgis.qgis.uri"):
+            return []
+        return [url.toLocalFile() for url in mime.urls()
+                if url.isLocalFile() and os.path.isfile(url.toLocalFile())]
+
+    def _database(self, view, event):
+        """The item of the database under the cursor, or None."""
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        item = data_item(view, view.indexAt(pos))
+        return item if item is not None and self.provider.acceptDrop(item, QgsDataItemGuiContext()) else None
+
+    @staticmethod
+    def _layers(files):
+        """The vector layers of the files, as the URIs of a drag of QGIS layers."""
+        uris = []
+        for path in files:
+            sublayers = [s for s in QgsProviderRegistry.instance().querySublayers(path)
+                         if s.type() == QgsMapLayerType.VectorLayer]
+            for sublayer in sublayers:
+                uri = QgsMimeDataUtils.Uri()
+                uri.layerType, uri.providerKey, uri.uri = "vector", sublayer.providerKey(), sublayer.uri()
+                # The name of the file, or of the layer in a file of several layers
+                uri.name = sublayer.name() if len(sublayers) > 1 else os.path.splitext(os.path.basename(path))[0]
+                uris.append(uri)
+        return uris
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.KeyPress:
+            view = self._view(watched)
+            # the keys go to the view itself, not to its viewport
+            return (view is not None and sip.unwrapinstance(watched) == sip.unwrapinstance(view)
+                    and self._delete_key(view, event))
+        if event.type() not in self._EVENTS:
+            return False
+        files = self._files(event.mimeData())
+        if not files:
+            return False  # QGIS layers, other data: the Browser handles them
+        if event.type() == QEvent.DragEnter:
+            event.acceptProposedAction()  # the moves then say where it can be dropped
+            return True
+        view = self._view(watched)
+        item = self._database(view, event) if view is not None else None
+        if item is None:
+            event.ignore()
+            return True
+        if event.type() == QEvent.Drop:
+            uris = self._layers(files)
+            if not uris:
+                self.provider.plugin.iface.messageBar().pushWarning(
+                    "H2GIS", tr("No vector layer in {files}").format(
+                        files=", ".join(os.path.basename(f) for f in files)))
+            else:
+                self.provider.handleDrop(item, QgsDataItemGuiContext(), QgsMimeDataUtils.encodeUriList(uris),
+                                         event.dropAction())
+        event.acceptProposedAction()
         return True

@@ -8,16 +8,13 @@ This code is part of the H2GIS project, LGPL 3.0.
 
 import os
 import re
-import tempfile
 import unicodedata
 
 from osgeo import gdal, ogr, osr
 from qgis.core import (
     QgsApplication,
     QgsAuthMethodConfig,
-    QgsCoordinateTransformContext,
     QgsSettings,
-    QgsVectorFileWriter,
     QgsWkbTypes,
 )
 
@@ -300,67 +297,379 @@ def create_table(path, table, geometry_type, crs_wkt, fields, user=DEFAULT_USER,
     ds = None
     return created
 
+# objects written by transaction, when a layer is exported
+# 50 000 is hudge but a good balance to avoid multiple writes on disk
+BATCH = 50000
+# The OGR type of the fields of QGIS, by the name of their type (QVariant)
+_FIELD_TYPES = {"int": ogr.OFTInteger, "uint": ogr.OFTInteger64, "qlonglong": ogr.OFTInteger64,
+                "qulonglong": ogr.OFTInteger64, "double": ogr.OFTReal, "bool": ogr.OFTInteger,
+                "QDate": ogr.OFTDate, "QTime": ogr.OFTTime, "QDateTime": ogr.OFTDateTime,
+                "QByteArray": ogr.OFTBinary}
 
-def _count_multi(gpkg):
-    """Number of Multi geometries of the GeoPackage written by export_layer."""
-    source = gdal.OpenEx(gpkg, gdal.OF_VECTOR)
-    try:
-        result = source.ExecuteSQL(
-            "SELECT COUNT(*) FROM layer WHERE ST_GeometryType(geom) LIKE 'MULTI%'")
-        if result is None:
-            return 0
-        count = result.GetNextFeature().GetField(0)
-        source.ReleaseResultSet(result)
-        return count or 0
-    finally:
-        source = None
+
+def _srs(crs):
+    """The GDAL SRS of a CRS of QGIS, or None."""
+    if not crs.isValid():
+        return None
+    srs = osr.SpatialReference()
+    srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    authid = crs.authid()
+    if authid.upper().startswith("EPSG:") and srs.ImportFromEPSG(int(authid.split(":")[1])) == 0:
+        return srs
+    return srs if srs.ImportFromWkt(crs.toWkt()) == 0 else None
+
+
+# Conversions of the values of QGIS for OGR, by the name of their type; other values are given as they are
+_CONVERTERS = {
+    "bool": int,
+    "QDate": lambda v: v.toString("yyyy-MM-dd"),
+    "QTime": lambda v: v.toString("HH:mm:ss.zzz"),
+    "QDateTime": lambda v: v.toString("yyyy-MM-ddTHH:mm:ss.zzz"),
+    "QByteArray": bytes,
+    "QVariantList": str,
+    "QStringList": str,
+    "QVariantMap": str,
+}
+
+
+def _h2_geometry_type(wkb_type, multi):
+    """The type of H2GIS of a geometry column (POLYGON Z, MULTIPOLYGON...) for a type of QGIS, or None."""
+    flat = QgsWkbTypes.flatType(QgsWkbTypes.linearType(wkb_type))
+    names = {QgsWkbTypes.Point: "POINT", QgsWkbTypes.LineString: "LINESTRING", QgsWkbTypes.Polygon: "POLYGON",
+             QgsWkbTypes.MultiPoint: "MULTIPOINT", QgsWkbTypes.MultiLineString: "MULTILINESTRING",
+             QgsWkbTypes.MultiPolygon: "MULTIPOLYGON"}
+    name = names.get(flat)
+    if name is None:  # a layer of several types: the column stays GEOMETRY
+        return None
+    if multi and not name.startswith("MULTI"):
+        name = "MULTI" + name
+    if QgsWkbTypes.hasZ(wkb_type) and QgsWkbTypes.hasM(wkb_type):
+        name += " ZM"
+    elif QgsWkbTypes.hasZ(wkb_type):
+        name += " Z"
+    elif QgsWkbTypes.hasM(wkb_type):
+        name += " M"
+    return name
 
 
 def export_layer(layer, path, table, user=DEFAULT_USER, password="", overwrite=True,
                  transform_context=None, feedback=None, geometry_name="THE_GEOM", *, extra=()):
     """
-    Copy a QGIS vector layer into a table of a database (created if needed),
-    and return the name of the table. The layer, of any provider, is written
-    to a GeoPackage first, then copied by GDAL into the database opened with
-    its user and password. The geometry column is named geometry_name
-    (THE_GEOM, as in H2GIS), not as in the GeoPackage (geom).
+    Copy a QGIS vector layer into a table of a database and return the name
+    of the table. The table is created, or replaced if overwrite is true; if
+    overwrite is false and the table exists, it is an error.
+
+    The objects of the layer, of any provider (PostGIS, WFS, file, memory,
+    edits not saved), are read by QGIS one by one and written by GDAL into the
+    database, BATCH objects by transaction: no copy on the disk, a memory that
+    does not depend on the size of the layer. The geometry column is named
+    geometry_name (THE_GEOM by default, the usual name in H2GIS), in the CRS of
+    the layer. It is created without a type, then gets the type of the layer
+    at the end; a Polygon (Line, Point) layer that holds Multi geometries
+    gives a MULTIPOLYGON (MULTILINESTRING, MULTIPOINT) table, its single
+    geometries converted with ST_Multi, without reading the layer again. A
+    layer of several types keeps a GEOMETRY column. Curved geometries are
+    segmentized (H2GIS has none). feedback: to cancel (the table is removed).
     """
     ds = open_database(path, user, password, update=True, create=True, extra=extra)
-    if not overwrite and _find_layer(ds, table) >= 0:
-        raise H2GISError(tr("The table {table} already exists in {path}").format(table=table, path=path))
-    with tempfile.TemporaryDirectory() as tmp:
-        gpkg = os.path.join(tmp, "layer.gpkg")
-        options = QgsVectorFileWriter.SaveVectorOptions()
-        options.driverName = "GPKG"
-        options.layerName = "layer"
-        if feedback is not None:
-            options.feedback = feedback
-        error, message, _, _ = QgsVectorFileWriter.writeAsVectorFormatV3(
-            layer, gpkg, transform_context or QgsCoordinateTransformContext(), options)
-        if error != QgsVectorFileWriter.NoError:
-            raise H2GISError(tr("Cannot read {layer}: {error}").format(layer=layer.name(), error=message))
+    index = _find_layer(ds, table)
+    if index >= 0:
+        if not overwrite:
+            raise H2GISError(tr("The table {table} already exists in {path}").format(table=table, path=path))
+        with _Errors() as errors:
+            if ds.DeleteLayer(index) != 0:
+                raise H2GISError(errors.text() or tr("Cannot replace the table {table}").format(table=table))
+    spatial = layer.isSpatial()
+    source = _gdal_source(layer)
+    if source is not None:  # a file: copied by GDAL itself, in a stream
+        return _translate(ds, source, layer, table, geometry_name, spatial, feedback)
+    srs = _srs(layer.crs()) if spatial else None
+    options = [f"GEOMETRY_NAME={geometry_name}"]
+    with _Errors() as errors:
+        out = ds.CreateLayer(table, srs, ogr.wkbUnknown if spatial else ogr.wkbNone, options)
+        if out is None:
+            raise H2GISError(errors.text() or tr("Cannot create the table {table}").format(table=table))
+    created = out.GetName()
+    # The fields; a field FID of the layer gives the FID of the objects (the column FID of the table)
+    fid_field = -1
+    columns = []  # (index in the layer, index in the table)
+    for i, field in enumerate(layer.fields()):
+        type_name = _qvariant_name(field.type())
+        if field.name().upper() == "FID" and type_name in ("int", "uint", "qlonglong", "qulonglong"):
+            fid_field = i
+            continue
+        definition = ogr.FieldDefn(field.name(), _FIELD_TYPES.get(type_name, ogr.OFTString))
+        if type_name == "bool":
+            definition.SetSubType(ogr.OFSTBoolean)
+        with _Errors() as errors:
+            if out.CreateField(definition) != 0:
+                raise H2GISError(errors.text() or tr("Cannot add the field {field}").format(field=field.name()))
+        columns.append((i, out.GetLayerDefn().GetFieldCount() - 1))
+    definition = out.GetLayerDefn()
+    # The conversions of the values, chosen once by field: the loop is run for each object
+    setters = []
+    for source, target in columns:
+        type_name = _qvariant_name(layer.fields()[source].type())
+        convert = _CONVERTERS.get(type_name)
+        setters.append((source, target, convert, type_name == "QByteArray"))
+    multi_types = {QgsWkbTypes.MultiPoint, QgsWkbTypes.MultiLineString, QgsWkbTypes.MultiPolygon,
+                   QgsWkbTypes.MultiCurve, QgsWkbTypes.MultiSurface}
+    # The objects without FID (e.g. added and not saved yet) get the next ones
+    # after the largest FID of the layer: else the table would give them FIDs
+    # that the next objects of the layer have
+    next_fid = 1
+    if fid_field >= 0:
+        largest = layer.maximumValue(fid_field)
+        if largest is not None and not (hasattr(largest, "isNull") and largest.isNull()):
+            next_fid = int(largest) + 1
+    count, multi, done = 0, 0, False
+    try:
+        with _Errors() as errors:  # one handler for all the objects
+            ds.StartTransaction()
+            for feature in layer.getFeatures():
+                if feedback is not None and count % 1000 == 0 and feedback.isCanceled():
+                    raise H2GISError(tr("Canceled"))
+                row = ogr.Feature(definition)
+                attributes = feature.attributes()
+                if fid_field >= 0:
+                    fid = attributes[fid_field]
+                    if fid is None or (hasattr(fid, "isNull") and fid.isNull()):
+                        fid = next_fid
+                    fid = int(fid)
+                    next_fid = max(next_fid, fid + 1)
+                    row.SetFID(fid)
+                for source, target, convert, binary in setters:
+                    value = attributes[source]
+                    if value is None or (hasattr(value, "isNull") and value.isNull()):
+                        row.SetFieldNull(target)
+                        continue
+                    if convert is not None:
+                        value = convert(value)
+                    if binary:
+                        row.SetFieldBinaryFromHexString(target, value.hex())
+                    else:
+                        row.SetField(target, value)
+                if spatial:
+                    geometry = feature.geometry()
+                    if not geometry.isNull():
+                        wkb_type = geometry.wkbType()
+                        if QgsWkbTypes.isCurvedType(wkb_type):
+                            geometry = geometry.__class__(geometry.constGet().segmentize())
+                            wkb_type = geometry.wkbType()
+                        if QgsWkbTypes.flatType(wkb_type) in multi_types:
+                            multi += 1
+                        row.SetGeometryDirectly(ogr.CreateGeometryFromWkb(bytes(geometry.asWkb())))
+                if out.CreateFeature(row) != 0:
+                    raise H2GISError(errors.text() or tr("Cannot write the object {fid}").format(fid=feature.id()))
+                count += 1
+                if count % BATCH == 0:
+                    ds.CommitTransaction()
+                    ds.StartTransaction()
+            ds.CommitTransaction()
+        if spatial:
+            _set_geometry_type(ds, created, geometry_name, layer, multi, feedback)
+        done = True
+    finally:
+        if not done:  # an error, or canceled: no table half written
+            try:
+                ds.RollbackTransaction()
+            except Exception:
+                pass
+            index = _find_layer(ds, created)
+            if index >= 0:
+                ds.DeleteLayer(index)
+        ds = None  # closed: the spatial index is made
+    return created
+
+
+def _translate(ds, source, layer, table, geometry_name, spatial, feedback):
+    """export_layer for a layer of a file: GDAL reads it and writes the table, without QGIS."""
+    path, name, subset = source
+    options = {"layers": [name], "layerName": table, "accessMode": "overwrite",
+               "layerCreationOptions": [f"GEOMETRY_NAME={geometry_name}"],
+               "geometryType": "GEOMETRY" if spatial else None}  # its type at the end, as for the others
+    if subset:
+        options["where"] = subset
+    if layer.crs().isValid():
+        srs = _srs(layer.crs())  # the CRS of the layer in QGIS, maybe set by the user
+        if srs is not None:
+            options["dstSRS"] = options["srcSRS"] = srs.ExportToWkt()
+    if feedback is not None:
+        options["callback"] = lambda progress, message, data: 0 if feedback.isCanceled() else 1
+    created, done = table, False
+    try:
+        source_ds = gdal.OpenEx(path, gdal.OF_VECTOR)
+        if source_ds is None:
+            raise H2GISError(tr("Cannot read {layer}").format(layer=layer.name()))
         if feedback is not None and feedback.isCanceled():
             raise H2GISError(tr("Canceled"))
-        translate = {"layers": ["layer"], "layerName": table, "accessMode": "overwrite",
-                     # else GDAL names the column as in the GeoPackage
-                     "layerCreationOptions": [f"GEOMETRY_NAME={geometry_name}"]}
-        multi = _count_multi(gpkg) if layer.isSpatial() else 0
-        if multi and not QgsWkbTypes.isMultiType(layer.wkbType()):
-            # A Polygon (Line) layer of QGIS may hold MultiPolygons
-            # (MultiLineStrings), that a POLYGON column of H2GIS refuses: the
-            # table is MultiPolygon (MultiLineString). A layer of single
-            # geometries keeps its type.
-            translate["geometryType"] = "PROMOTE_TO_MULTI"
-            message = tr("{layer}: {count} Multi geometries in a {type} layer: the table {table} "
-                         "is Multi, to hold them").format(
-                layer=layer.name(), count=multi, type=QgsWkbTypes.displayString(layer.wkbType()), table=table)
-            if feedback is not None and hasattr(feedback, "pushInfo"):
-                feedback.pushInfo(message)
-        _gdal(gdal.VectorTranslate, ds, gpkg, options=gdal.VectorTranslateOptions(**translate))
-    index = _find_layer(ds, table)
-    created = ds.GetLayer(index).GetName() if index >= 0 else table
-    ds = None
+        _gdal(gdal.VectorTranslate, ds, source_ds, options=gdal.VectorTranslateOptions(
+            **{k: v for k, v in options.items() if v is not None}))
+        if feedback is not None and feedback.isCanceled():
+            raise H2GISError(tr("Canceled"))
+        index = _find_layer(ds, table)
+        created = ds.GetLayer(index).GetName() if index >= 0 else table
+        if spatial:
+            _set_geometry_type(ds, created, geometry_name, layer, None, feedback)
+        done = True
+    finally:
+        if not done:
+            index = _find_layer(ds, created)
+            if index >= 0:
+                ds.DeleteLayer(index)
+        ds = None
     return created
+
+
+def _qvariant_name(type_id):
+    """The name of a type of QVariant (int, double, QDate...)."""
+    from qgis.PyQt.QtCore import QVariant
+
+    try:
+        return QVariant.typeToName(type_id) or ""
+    except TypeError:
+        return QVariant.typeToName(int(type_id)) or ""
+
+
+def _set_geometry_type(ds, table, column, layer, multi, feedback=None):
+    """
+    The type of the geometry column of a table filled by export_layer, from
+    the geometries written in it, not from the type that the layer gives (a
+    polygon layer may hold lines): the type of its geometries when they are
+    of one kind (POLYGON, or MULTIPOLYGON when some are Multi or the layer is
+    Multi), else the column stays GEOMETRY. A table without geometry gets the
+    type of the layer. multi: the number of Multi geometries, or None to count
+    them in the table.
+    """
+    quoted_table, quoted_column = _quote(table), _quote(column)
+    kinds = _rows(ds, f"SELECT DISTINCT ST_GeometryType({quoted_column}), ST_CoordDim({quoted_column}) "
+                      f"FROM {quoted_table} WHERE {quoted_column} IS NOT NULL")
+    # ST_GeometryType gives POLYGON, POLYGONZ, MULTIPOLYGONZM...: the dimension comes from ST_CoordDim
+    types = {re.sub(r"(ZM|Z|M)$", "", str(kind).upper().replace(" ", ""))
+             if re.match(r"^(MULTI)?(POINT|LINESTRING|POLYGON)(ZM|Z|M)$", str(kind).upper().replace(" ", ""))
+             else str(kind).upper() for kind, _ in kinds}
+    dimensions = {int(dimension or 2) for _, dimension in kinds}
+    single_layer = not QgsWkbTypes.isMultiType(layer.wkbType())
+    flat_types = {"POINT": QgsWkbTypes.Point, "LINESTRING": QgsWkbTypes.LineString, "POLYGON": QgsWkbTypes.Polygon}
+    if not types:
+        wkb_type, has_multi = layer.wkbType(), not single_layer
+    else:
+        bases = {t[len("MULTI"):] if t.startswith("MULTI") else t for t in types}
+        base = next(iter(bases))
+        if len(bases) > 1 or base not in flat_types or len(dimensions) > 1:
+            if feedback is not None and hasattr(feedback, "pushInfo"):
+                feedback.pushInfo(tr("{layer}: geometries of several types ({types}): the column {column} of "
+                                     "the table {table} stays GEOMETRY").format(
+                    layer=layer.name(), types=", ".join(sorted(types)), column=column, table=table))
+            return
+        wkb_type = flat_types[base]
+        dimension = next(iter(dimensions))
+        if dimension == 4 or (dimension == 3 and not (QgsWkbTypes.hasM(layer.wkbType())
+                                                      and not QgsWkbTypes.hasZ(layer.wkbType()))):
+            wkb_type = QgsWkbTypes.addZ(wkb_type)
+        if dimension == 4 or (dimension == 3 and QgsWkbTypes.hasM(layer.wkbType())
+                              and not QgsWkbTypes.hasZ(layer.wkbType())):
+            wkb_type = QgsWkbTypes.addM(wkb_type)
+        has_multi = not single_layer or any(t.startswith("MULTI") for t in types)
+    name = _h2_geometry_type(wkb_type, has_multi)
+    if name is None:
+        return
+    if name.startswith("MULTI"):
+        # single geometries in a Multi column: made Multi
+        _execute(ds, f"UPDATE {quoted_table} SET {quoted_column} = ST_Multi({quoted_column}) "
+                     f"WHERE {quoted_column} IS NOT NULL AND ST_GeometryType({quoted_column}) NOT LIKE 'MULTI%'")
+        if single_layer and types and feedback is not None and hasattr(feedback, "pushInfo"):
+            if multi is None:
+                multi = _count(ds, f"SELECT COUNT(*) FROM {quoted_table} WHERE ST_GeometryType({quoted_column}) "
+                                   f"LIKE 'MULTI%'")
+            if multi:
+                feedback.pushInfo(tr("{layer}: {count} Multi geometries in a {type} layer: the table {table} "
+                                     "is Multi, to hold them").format(
+                    layer=layer.name(), count=multi, type=QgsWkbTypes.displayString(layer.wkbType()), table=table))
+    srs = ds.GetLayerByName(table).GetSpatialRef()
+    code = 0
+    if srs is not None:
+        srs.AutoIdentifyEPSG()
+        code = int(srs.GetAuthorityCode(None) or 0)
+    type_sql = f"GEOMETRY({name}, {code})" if code else f"GEOMETRY({name})"
+    _execute(ds, f"ALTER TABLE {quoted_table} ALTER COLUMN {quoted_column} SET DATA TYPE {type_sql}")
+
+
+def _rows(ds, sql):
+    """The rows of a query, as tuples."""
+    with _Errors() as errors:
+        result = ds.ExecuteSQL(sql)
+        if result is None:
+            raise H2GISError(errors.text())
+    try:
+        count = result.GetLayerDefn().GetFieldCount()
+        return [tuple(feature.GetField(i) for i in range(count)) for feature in result]
+    finally:
+        ds.ReleaseResultSet(result)
+
+
+def _count(ds, sql):
+    with _Errors() as errors:
+        result = ds.ExecuteSQL(sql)
+        if result is None:
+            raise H2GISError(errors.text())
+    try:
+        feature = result.GetNextFeature()
+        return int(feature.GetField(0) or 0) if feature is not None else 0
+    finally:
+        ds.ReleaseResultSet(result)
+
+
+def _gdal_source(layer):
+    """
+    (file, layer name, filter) of a layer that GDAL can read itself: a layer
+    of a file (ogr provider) without edits not saved; else None.
+    """
+    if layer.providerType() != "ogr" or layer.isModified():
+        return None
+    parts = layer.source().split("|")
+    path = parts[0]
+    if not os.path.isfile(path):
+        return None
+    name, subset = None, layer.subsetString().strip()
+    for part in parts[1:]:
+        if part.startswith("layername="):
+            name = part[len("layername="):]
+        elif part.startswith("layerid="):
+            source = gdal.OpenEx(path, gdal.OF_VECTOR)
+            if source is None:
+                return None
+            name = source.GetLayer(int(part[len("layerid="):])).GetName()
+            source = None
+        elif part.startswith("subset="):
+            subset = part[len("subset="):].strip()
+        else:
+            return None  # an option (geometrytype=, option:...) that a plain copy would not keep
+    if subset.upper().startswith("SELECT"):
+        return None  # an SQL layer: read by QGIS
+    if name is None:
+        source = gdal.OpenEx(path, gdal.OF_VECTOR)
+        if source is None or source.GetLayerCount() != 1:
+            return None
+        name = source.GetLayer(0).GetName()
+        source = None
+    return path, name, subset
+
+
+def _quote(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _execute(ds, sql):
+    with _Errors() as errors:
+        try:
+            result = ds.ExecuteSQL(sql)
+        except RuntimeError as error:
+            raise H2GISError(errors.text() if errors.messages else str(error)) from error
+        if errors.messages:
+            raise H2GISError(errors.text())
+    if result is not None:
+        ds.ReleaseResultSet(result)
 
 
 def _value(feature, i):
